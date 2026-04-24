@@ -1,0 +1,10 @@
+anthropic
+duckdb
+fastapi
+uvicorn
+h3
+pandas
+pyarrow
+requests
+python-dotenv
+pydantic

@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>geo-llm</title>
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/h3-js@4.1.0/dist/h3-js.umd.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, sans-serif; display: flex; height: 100vh; background: #0f0f0f; color: #e0e0e0; }
+
+    #map { flex: 1; cursor: crosshair; }
+    #map.idle { cursor: default; }
+
+    #sidebar {
+      width: 360px;
+      display: flex;
+      flex-direction: column;
+      background: #1a1a1a;
+      border-left: 1px solid #2a2a2a;
+      overflow: hidden;
+    }
+
+    #sidebar-header {
+      padding: 16px;
+      border-bottom: 1px solid #2a2a2a;
+    }
+
+    #sidebar-header h1 {
+      font-size: 14px;
+      font-weight: 600;
+      color: #fff;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+
+    #sidebar-header p {
+      font-size: 12px;
+      color: #666;
+      margin-top: 4px;
+    }
+
+    #draw-controls {
+      padding: 10px 16px;
+      border-bottom: 1px solid #2a2a2a;
+      display: flex;
+      gap: 8px;
+    }
+
+    #draw-controls button {
+      flex: 1;
+      border: 1px solid #333;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 7px 10px;
+      cursor: pointer;
+      background: #111;
+      color: #aaa;
+    }
+
+    #btn-draw { border-color: #2a6ef5 !important; color: #2a6ef5 !important; }
+    #btn-draw.active { background: #2a6ef5 !important; color: #fff !important; }
+    #btn-clear { }
+    #btn-clear:hover { border-color: #555; color: #ccc; }
+
+    #question-row {
+      padding: 12px 16px;
+      border-bottom: 1px solid #2a2a2a;
+      display: flex;
+      gap: 8px;
+    }
+
+    #question {
+      flex: 1;
+      background: #111;
+      border: 1px solid #333;
+      border-radius: 6px;
+      color: #e0e0e0;
+      font-size: 13px;
+      padding: 8px 10px;
+      outline: none;
+    }
+
+    #question:focus { border-color: #555; }
+
+    #ask-btn {
+      background: #2a6ef5;
+      border: none;
+      border-radius: 6px;
+      color: #fff;
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 500;
+      padding: 8px 14px;
+      white-space: nowrap;
+    }
+
+    #ask-btn:hover { background: #1a5edf; }
+    #ask-btn:disabled { background: #333; color: #555; cursor: default; }
+
+    #results {
+      flex: 1;
+      overflow-y: auto;
+      padding: 16px;
+    }
+
+    .state-msg { color: #555; font-size: 13px; line-height: 1.5; }
+
+    .answer-card {
+      background: #111;
+      border: 1px solid #2a2a2a;
+      border-radius: 8px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+
+    .answer-card .meta { font-size: 11px; color: #555; margin-bottom: 8px; }
+    .answer-card .text { font-size: 13px; line-height: 1.6; color: #d0d0d0; }
+
+    .spinner {
+      display: inline-block;
+      width: 14px; height: 14px;
+      border: 2px solid #333;
+      border-top-color: #2a6ef5;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    #res-indicator {
+      padding: 8px 16px;
+      font-size: 11px;
+      color: #555;
+      border-top: 1px solid #2a2a2a;
+    }
+  </style>
+</head>
+<body>
+
+<div id="map"></div>
+
+<div id="sidebar">
+  <div id="sidebar-header">
+    <h1>geo-llm</h1>
+    <p>Draw a polygon, then ask a question about the area.</p>
+  </div>
+
+  <div id="draw-controls">
+    <button id="btn-draw">Draw polygon</button>
+    <button id="btn-clear">Clear</button>
+  </div>
+
+  <div id="question-row">
+    <input id="question" type="text" placeholder="Describe this area." value="Describe this area.">
+    <button id="ask-btn" disabled>Ask</button>
+  </div>
+
+  <div id="results">
+    <p class="state-msg">Click "Draw polygon", then click on the map to place points. Double-click to finish.</p>
+  </div>
+
+  <div id="res-indicator">No polygon drawn.</div>
+</div>
+
+<script>
+  const map = new maplibregl.Map({
+    container: 'map',
+    style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+    center: [-75.16, 39.95],
+    zoom: 10,
+  });
+  map.addControl(new maplibregl.NavigationControl(), 'top-left');
+
+  // ── Drawing state ──────────────────────────────────────────────
+  let drawing = false;
+  let points = [];           // [[lng, lat], ...]
+  let finishedPolygon = null; // GeoJSON Polygon geometry
+
+  const btnDraw  = document.getElementById('btn-draw');
+  const btnClear = document.getElementById('btn-clear');
+  const askBtn   = document.getElementById('ask-btn');
+  const results  = document.getElementById('res-indicator');
+  const resultsPanel = document.getElementById('results');
+
+  map.on('load', () => {
+    // ── Sources ──────────────────────────────────────────────────
+    map.addSource('draw', {
+      type: 'geojson',
+      data: { type: 'FeatureCollection', features: [] },
+    });
+    map.addSource('cells', {
+      type: 'geojson',
+      data: { type: 'FeatureCollection', features: [] },
+    });
+
+    // Region bbox outline (driven by API config)
+    const BBOX = [-76.464844, 39.266284, -74.146729, 40.82628];
+    map.addSource('region-bbox', {
+      type: 'geojson',
+      data: {
+        type: 'Feature',
+        geometry: {
+          type: 'Polygon',
+          coordinates: [[
+            [BBOX[0], BBOX[1]], [BBOX[2], BBOX[1]],
+            [BBOX[2], BBOX[3]], [BBOX[0], BBOX[3]],
+            [BBOX[0], BBOX[1]],
+          ]],
+        },
+      },
+    });
+    map.addLayer({
+      id: 'region-bbox-line',
+      type: 'line',
+      source: 'region-bbox',
+      paint: { 'line-color': '#444', 'line-width': 1, 'line-dasharray': [4, 3] },
+    });
+
+    // H3 cell fill
+    map.addLayer({ id: 'cells-fill', type: 'fill', source: 'cells',
+      paint: { 'fill-color': '#2a6ef5', 'fill-opacity': 0.2 } });
+    map.addLayer({ id: 'cells-line', type: 'line', source: 'cells',
+      paint: { 'line-color': '#2a6ef5', 'line-width': 1, 'line-opacity': 0.7 } });
+
+    // Drawn polygon fill + outline
+    map.addLayer({ id: 'draw-fill', type: 'fill', source: 'draw',
+      filter: ['==', '$type', 'Polygon'],
+      paint: { 'fill-color': '#fff', 'fill-opacity': 0.05 } });
+    map.addLayer({ id: 'draw-line', type: 'line', source: 'draw',
+      paint: { 'line-color': '#fff', 'line-width': 1.5, 'line-dasharray': [3, 2] } });
+
+    // Vertex dots
+    map.addLayer({ id: 'draw-points', type: 'circle', source: 'draw',
+      filter: ['==', '$type', 'Point'],
+      paint: { 'circle-radius': 4, 'circle-color': '#fff', 'circle-stroke-width': 1, 'circle-stroke-color': '#000' } });
+  });
+
+  function setDrawSource() {
+    if (!map.getSource('draw')) return;
+    const features = [];
+
+    if (points.length > 0) {
+      // Vertex dots
+      points.forEach(pt => features.push({
+        type: 'Feature', geometry: { type: 'Point', coordinates: pt }, properties: {},
+      }));
+      // Preview line / polygon
+      if (points.length > 1) {
+        if (finishedPolygon) {
+          features.push({ type: 'Feature', geometry: finishedPolygon, properties: {} });
+        } else {
+          features.push({
+            type: 'Feature',
+            geometry: { type: 'LineString', coordinates: points },
+            properties: {},
+          });
+        }
+      }
+    }
+
+    map.getSource('draw').setData({ type: 'FeatureCollection', features });
+  }
+
+  function startDrawing() {
+    drawing = true;
+    points = [];
+    finishedPolygon = null;
+    askBtn.disabled = true;
+    results.textContent = 'No polygon drawn.';
+    resultsPanel.innerHTML = '<p class="state-msg">Click to place points. Double-click to finish.</p>';
+    setDrawSource();
+    clearCells();
+    btnDraw.classList.add('active');
+    document.getElementById('map').classList.remove('idle');
+  }
+
+  function finishDrawing() {
+    if (points.length < 3) {
+      resultsPanel.innerHTML = '<p class="state-msg">Need at least 3 points to make a polygon.</p>';
+      cancelDrawing();
+      return;
+    }
+    drawing = false;
+    btnDraw.classList.remove('active');
+    document.getElementById('map').classList.add('idle');
+
+    const ring = [...points, points[0]]; // close ring
+    finishedPolygon = { type: 'Polygon', coordinates: [ring] };
+    setDrawSource();
+    askBtn.disabled = false;
+
+    // Show cell estimate
+    try {
+      const cells7 = h3.polygonToCells(finishedPolygon.coordinates, 7, true);
+      let res = 7;
+      if (cells7.length > 300) res = 5;
+      else if (cells7.length <= 30) res = 9;
+      results.textContent = `~${cells7.length} r7 cells → will query r${res}`;
+    } catch (e) {
+      results.textContent = 'Polygon ready.';
+    }
+    resultsPanel.innerHTML = '<p class="state-msg">Polygon ready. Ask a question or draw a new one.</p>';
+  }
+
+  function cancelDrawing() {
+    drawing = false;
+    btnDraw.classList.remove('active');
+    document.getElementById('map').classList.add('idle');
+  }
+
+  function clearAll() {
+    drawing = false;
+    points = [];
+    finishedPolygon = null;
+    askBtn.disabled = true;
+    btnDraw.classList.remove('active');
+    document.getElementById('map').classList.add('idle');
+    setDrawSource();
+    clearCells();
+    results.textContent = 'No polygon drawn.';
+    resultsPanel.innerHTML = '<p class="state-msg">Click "Draw polygon", then click on the map to place points. Double-click to finish.</p>';
+  }
+
+  function clearCells() {
+    if (map.getSource('cells')) {
+      map.getSource('cells').setData({ type: 'FeatureCollection', features: [] });
+    }
+  }
+
+  // ── Map click: add point ───────────────────────────────────────
+  map.on('click', e => {
+    if (!drawing) return;
+    points.push([e.lngLat.lng, e.lngLat.lat]);
+    setDrawSource();
+  });
+
+  // ── Double-click: finish ───────────────────────────────────────
+  map.on('dblclick', e => {
+    if (!drawing) return;
+    e.preventDefault();
+    // Remove the last point added by the click that fired with dblclick
+    if (points.length > 0) points.pop();
+    finishDrawing();
+  });
+
+  // ── Buttons ────────────────────────────────────────────────────
+  btnDraw.addEventListener('click', startDrawing);
+  btnClear.addEventListener('click', clearAll);
+
+  // ── Query ──────────────────────────────────────────────────────
+  function highlightCells(cellIds) {
+    const features = cellIds.map(id => {
+      const boundary = h3.cellToBoundary(id); // [[lat, lng], ...]
+      const coords = boundary.map(([lat, lng]) => [lng, lat]);
+      coords.push(coords[0]);
+      return { type: 'Feature', geometry: { type: 'Polygon', coordinates: [coords] }, properties: { id } };
+    });
+    map.getSource('cells').setData({ type: 'FeatureCollection', features });
+  }
+
+  async function runQuery() {
+    if (!finishedPolygon) return;
+
+    askBtn.disabled = true;
+    resultsPanel.innerHTML = '<p class="state-msg"><span class="spinner"></span>Analyzing area…</p>';
+
+    try {
+      const resp = await fetch('/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          polygon: finishedPolygon,
+          question: document.getElementById('question').value || 'Describe this area.',
+        }),
+      });
+
+      if (!resp.ok) {
+        const err = await resp.json();
+        throw new Error(err.detail || 'Server error');
+      }
+
+      const data = await resp.json();
+      highlightCells(data.cells);
+
+      resultsPanel.innerHTML = `
+        <div class="answer-card">
+          <div class="meta">r${data.resolution} · ${data.cell_count} active cells · ${data.cells.length} total</div>
+          <div class="text">${data.answer.replace(/\n/g, '<br>')}</div>
+        </div>
+      `;
+    } catch (err) {
+      resultsPanel.innerHTML = `<p class="state-msg" style="color:#c04040;">Error: ${err.message}</p>`;
+    } finally {
+      askBtn.disabled = false;
+    }
+  }
+
+  askBtn.addEventListener('click', runQuery);
+  document.getElementById('question').addEventListener('keydown', e => {
+    if (e.key === 'Enter') runQuery();
+  });
+</script>
+</body>
+</html>
