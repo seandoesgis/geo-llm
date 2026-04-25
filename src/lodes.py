@@ -6,14 +6,15 @@ Downloads LODES8 WAC (Workplace Area Characteristics) files from the Census
 LEHD server and aggregates job counts by H3 cell.
 
 Sources:
-  WAC:  https://lehd.ces.census.gov/data/lodes/LODES8/{state}/wac/
-  BG centroids: Census TIGER/Line 2020 block group shapefiles
+  WAC:         https://lehd.ces.census.gov/data/lodes/LODES8/{state}/wac/
+  Block cents: https://www2.census.gov/geo/tiger/TIGER2020/TABBLOCK20/
 
 Strategy:
-  1. Download WAC CSV.GZ per state — job counts at census block level
-  2. Aggregate blocks → block groups (first 12 chars of 15-digit block GEOID)
-  3. Download TIGER BG shapefiles → extract INTPTLAT/INTPTLON centroids
-  4. Join WAC to centroids, assign H3 cell at each resolution
+  1. Download WAC CSV.GZ per state — job counts at census block level (15-digit GEOID)
+  2. Download TIGER 2020 tabblock shapefiles and extract INTPTLAT20/INTPTLON20 centroids
+  3. Join WAC blocks to centroids — no BG rollup; census blocks (~0.02 km²) are smaller
+     than all three H3 resolutions used here, so centroid assignment is essentially exact
+  4. Assign each block to its H3 cell at each resolution
   5. Sum job counts per cell, derive dominant sector
   6. Write to cell_summaries
 
@@ -52,8 +53,8 @@ DB_PATH   = Path("data/cell_store.duckdb")
 CACHE_DIR = Path("data/lodes")
 RESS      = [5, 7, 9]
 
-LODES_BASE   = "https://lehd.ces.census.gov/data/lodes/LODES8"
-TIGER_BG_URL = "https://www2.census.gov/geo/tiger/TIGER2020/BG"
+LODES_BASE         = "https://lehd.ces.census.gov/data/lodes/LODES8"
+TIGER_TABBLOCK_URL = "https://www2.census.gov/geo/tiger/TIGER2020/TABBLOCK20"
 
 FIPS_TO_ABBR: dict[str, str] = {
     "01": "al", "02": "ak", "04": "az", "05": "ar", "06": "ca",
@@ -100,7 +101,7 @@ def _download(url: str, dest: Path, label: str) -> bool:
         return False
 
 
-# ── Step 1: LODES WAC → block group aggregation ───────────────────────────────
+# ── Step 1: LODES WAC at block level ─────────────────────────────────────────
 
 def load_wac(state_fips: str, year: str) -> pd.DataFrame | None:
     abbr = FIPS_TO_ABBR.get(state_fips)
@@ -121,27 +122,27 @@ def load_wac(state_fips: str, year: str) -> pd.DataFrame | None:
 
     keep = ["w_geocode"] + [c for c in WAC_COLS if c in df.columns]
     df = df[keep].copy()
-
-    # Roll up block → block group (first 12 of 15-digit block GEOID)
-    df["bg_geoid"] = df["w_geocode"].str[:12]
-    agg = df.groupby("bg_geoid")[[c for c in WAC_COLS if c in df.columns]].sum().reset_index()
-    print(f"  WAC {abbr.upper()}: {len(agg):,} block groups with jobs")
-    return agg
+    print(f"  WAC {abbr.upper()}: {len(df):,} census blocks with jobs")
+    return df
 
 
-# ── Step 2: TIGER block group centroids ───────────────────────────────────────
+# ── Step 2: TIGER tabblock20 block centroids ──────────────────────────────────
 
-def load_bg_centroids(state_fips: str) -> pd.DataFrame | None:
+def load_block_centroids(state_fips: str) -> pd.DataFrame | None:
+    """
+    Download TIGER 2020 tabblock shapefile and extract INTPTLAT20/INTPTLON20
+    internal-point coordinates (~20-410 MB/state, cached after first run).
+    """
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    zip_name = f"tl_2020_{state_fips}_bg.zip"
+    zip_name = f"tl_2020_{state_fips}_tabblock20.zip"
     zip_path = CACHE_DIR / zip_name
-    extract  = CACHE_DIR / f"bg_{state_fips}"
-    url      = f"{TIGER_BG_URL}/{zip_name}"
+    extract  = CACHE_DIR / f"tabblock_{state_fips}"
+    url      = f"{TIGER_TABBLOCK_URL}/{zip_name}"
 
-    if not _download(url, zip_path, f"TIGER BG {state_fips}"):
+    if not _download(url, zip_path, f"TIGER tabblock20 {state_fips}"):
         return None
 
-    shp_path = extract / f"tl_2020_{state_fips}_bg.shp"
+    shp_path = extract / f"tl_2020_{state_fips}_tabblock20.shp"
     if not shp_path.exists():
         extract.mkdir(exist_ok=True)
         with zipfile.ZipFile(zip_path) as zf:
@@ -150,18 +151,18 @@ def load_bg_centroids(state_fips: str) -> pd.DataFrame | None:
     try:
         con = make_spatial_con()
         df = con.execute(f"""
-            SELECT GEOID,
-                   CAST(INTPTLAT AS DOUBLE) AS lat,
-                   CAST(INTPTLON AS DOUBLE) AS lon
+            SELECT GEOID20                    AS block_geoid,
+                   CAST(INTPTLAT20 AS DOUBLE) AS lat,
+                   CAST(INTPTLON20 AS DOUBLE) AS lon
             FROM ST_Read('{shp_path}')
         """).fetchdf()
         con.close()
     except Exception as exc:
-        print(f"  TIGER BG {state_fips}: read failed — {exc}")
+        print(f"  TIGER tabblock20 {state_fips}: read failed — {exc}")
         return None
 
-    print(f"  TIGER BG {state_fips}: {len(df):,} block groups")
-    return df.rename(columns={"GEOID": "bg_geoid"})
+    print(f"  TIGER tabblock20 {state_fips}: {len(df):,} census blocks")
+    return df
 
 
 # ── Step 3: Assign H3, aggregate per cell ────────────────────────────────────
@@ -172,7 +173,7 @@ def build_job_cells(state_fips_list: list[str], year: str) -> pd.DataFrame:
 
     for fips in state_fips_list:
         wac = load_wac(fips, year)
-        centroids = load_bg_centroids(fips)
+        centroids = load_block_centroids(fips)
         if wac is not None:
             wac_frames.append(wac)
         if centroids is not None:
@@ -185,8 +186,8 @@ def build_job_cells(state_fips_list: list[str], year: str) -> pd.DataFrame:
     wac_df  = pd.concat(wac_frames, ignore_index=True)
     cent_df = pd.concat(centroid_frames, ignore_index=True)
 
-    merged = wac_df.merge(cent_df, on="bg_geoid", how="inner")
-    print(f"  Joined: {len(merged):,} block groups with jobs + centroids")
+    merged = wac_df.merge(cent_df, left_on="w_geocode", right_on="block_geoid", how="inner")
+    print(f"  Joined: {len(merged):,} census blocks with jobs + centroids")
 
     records: list[dict] = []
 
@@ -295,7 +296,7 @@ def main():
     print(f"States : {state_fips}")
     print(f"Year   : {args.year}\n")
 
-    print("Step 1/2: Downloading LODES WAC + TIGER block group centroids...")
+    print("Step 1/2: Downloading LODES WAC + TIGER tabblock20 block centroids...")
     job_cells = build_job_cells(state_fips, args.year)
     print()
 

@@ -5,8 +5,16 @@ ACS demographic enrichment — runs after ingest.py.
 Fetches ACS 2023 5-year estimates from the Census API and joins them to
 cell_summaries via Census TIGER/Line 2020 block group geometries.
 
-Block group polygons are converted to H3 cells using geo_to_cells, so each
-cell receives the ACS attributes of every block group it overlaps.
+Block group polygons are intersected with H3 cells using DuckDB spatial to
+compute area weights. Each cell accumulates a weighted sum from all block
+groups that overlap it:
+
+  count columns (acs_pop):        sum(weight × bg_count)
+  rate columns (renter/transit/poverty): derived from weighted raw counts
+  median columns (income/home value): population-weighted average
+
+This avoids the "last write wins" error of simple polygon-to-cells coverage
+and gives cells near BG boundaries their correct proportional values.
 
 Sources:
   ACS data:    https://api.census.gov/data/2023/acs/acs5
@@ -14,15 +22,15 @@ Sources:
 
 Adds columns to cell_summaries:
   acs_pop               - total population
-  acs_median_income     - median household income
-  acs_median_home_value - median home value
+  acs_median_income     - median household income (pop-weighted avg across BGs)
+  acs_median_home_value - median home value (unit-weighted avg across BGs)
   acs_renter_rate       - renter-occupied share
   acs_transit_rate      - transit commuter share
   acs_poverty_rate      - share below poverty line
 
 Usage:
-    python src/supplemental.py
-    python src/supplemental.py --state-fips 42 34   # override states
+    python src/acs.py
+    python src/acs.py --state-fips 42 34   # override states
 """
 
 from __future__ import annotations
@@ -116,10 +124,13 @@ def load_tiger_bg(state_fips: str) -> pd.DataFrame | None:
     return df
 
 
-# ── Step 2: Fetch ACS from Census API ─────────────────────────────────────────
+# ── Step 2: Fetch ACS raw counts from Census API ──────────────────────────────
 
 def fetch_acs(counties: dict[str, list[str]]) -> dict[str, dict]:
-    """Fetch ACS 5-year estimates for all counties. Returns {geoid: {field: value}}."""
+    """
+    Fetch ACS 5-year estimates. Returns raw counts keyed by 12-digit BG GEOID
+    so they can be area-weighted during cell accumulation.
+    """
     print("  Fetching ACS attributes from Census API...")
     rows = []
     for state, county_list in counties.items():
@@ -147,28 +158,23 @@ def fetch_acs(counties: dict[str, list[str]]) -> dict[str, dict]:
 
     lookup: dict[str, dict] = {}
     for _, row in df.iterrows():
-        pop   = safe(row["B01003_001E"])
-        hu    = safe(row["B25001_001E"])
-        owner = safe(row["B25003_002E"])
-        rent  = safe(row["B25003_003E"])
-        work  = safe(row["B08301_001E"])
-        tran  = safe(row["B08301_010E"])
-        pov_u = safe(row["B17001_001E"])
-        pov_b = safe(row["B17001_002E"])
         lookup[row["geoid"]] = {
-            "acs_pop":               pop,
-            "acs_median_income":     safe(row["B19013_001E"]),
-            "acs_median_home_value": safe(row["B25077_001E"]),
-            "acs_renter_rate":       (rent / (owner + rent)) if owner and rent and (owner + rent) > 0 else None,
-            "acs_transit_rate":      (tran / work) if tran and work and work > 0 else None,
-            "acs_poverty_rate":      (pov_b / pov_u) if pov_b and pov_u and pov_u > 0 else None,
+            "pop":          safe(row["B01003_001E"]),
+            "owner":        safe(row["B25003_002E"]),
+            "renter":       safe(row["B25003_003E"]),
+            "workers":      safe(row["B08301_001E"]),
+            "transit":      safe(row["B08301_010E"]),
+            "pov_universe": safe(row["B17001_001E"]),
+            "pov_below":    safe(row["B17001_002E"]),
+            "median_income":     safe(row["B19013_001E"]),
+            "median_home_value": safe(row["B25077_001E"]),
         }
 
     print(f"  ACS: {len(lookup):,} block groups fetched")
     return lookup
 
 
-# ── Step 3: H3 cell assignment via polygon coverage ───────────────────────────
+# ── Step 3: H3 cell set from BG polygon ───────────────────────────────────────
 
 def geojson_to_cells(geometry: dict, res: int) -> list[str]:
     """Convert a GeoJSON Polygon or MultiPolygon to H3 cells. Falls back to centroid."""
@@ -195,10 +201,68 @@ def geojson_to_cells(geometry: dict, res: int) -> list[str]:
     return []
 
 
+# ── Step 4: Area weights via DuckDB spatial ───────────────────────────────────
+
+def _bg_cell_weights(
+    spatial_con: duckdb.DuckDBPyConnection,
+    bg_geojson: str,
+    cells: list[str],
+) -> dict[str, float]:
+    """
+    For each H3 cell overlapping this BG, compute intersection_area / bg_area.
+    Falls back to equal split (1/n) if the spatial computation fails.
+    """
+    if not cells:
+        return {}
+
+    cell_rows = []
+    for cell_id in cells:
+        boundary = h3.cell_to_boundary(cell_id)  # [(lat, lon), ...]
+        ring = [[lon, lat] for lat, lon in boundary]
+        ring.append(ring[0])  # close ring
+        cell_rows.append({
+            "cell_id":    cell_id,
+            "cell_geojson": json.dumps({"type": "Polygon", "coordinates": [ring]}),
+        })
+
+    cells_df = pd.DataFrame(cell_rows)
+    bg_df    = pd.DataFrame([{"bg_geojson": bg_geojson}])
+    spatial_con.register("_wt_cells", cells_df)
+    spatial_con.register("_wt_bg",    bg_df)
+
+    try:
+        result = spatial_con.execute("""
+            SELECT
+                c.cell_id,
+                CASE
+                    WHEN ST_Area(ST_GeomFromGeoJSON(b.bg_geojson)) > 0
+                    THEN COALESCE(
+                             ST_Area(ST_Intersection(
+                                 ST_GeomFromGeoJSON(b.bg_geojson),
+                                 ST_GeomFromGeoJSON(c.cell_geojson)
+                             )),
+                             0.0
+                         ) / ST_Area(ST_GeomFromGeoJSON(b.bg_geojson))
+                    ELSE 0.0
+                END AS weight
+            FROM _wt_cells c
+            CROSS JOIN _wt_bg b
+        """).fetchdf()
+        weights = dict(zip(result["cell_id"], result["weight"]))
+    except Exception:
+        weights = {cell: 1.0 / len(cells) for cell in cells}
+    finally:
+        spatial_con.unregister("_wt_cells")
+        spatial_con.unregister("_wt_bg")
+
+    return weights
+
+
+# ── Step 5: Build area-weighted ACS cells ────────────────────────────────────
+
 def build_acs_cells(counties: dict[str, list[str]]) -> pd.DataFrame:
     state_fips_list = list(counties.keys())
 
-    # Download TIGER BG geometries for all states
     bg_frames: list[pd.DataFrame] = []
     for fips in state_fips_list:
         df = load_tiger_bg(fips)
@@ -210,36 +274,92 @@ def build_acs_cells(counties: dict[str, list[str]]) -> pd.DataFrame:
         return pd.DataFrame()
 
     bg_df = pd.concat(bg_frames, ignore_index=True)
-
-    # Fetch ACS attributes
     acs_lookup = fetch_acs(counties)
 
+    spatial_con = make_spatial_con()
     records: list[dict] = []
 
     for res in RESS:
-        print(f"  Building r{res} ACS cells...")
-        cell_attrs: dict[str, dict] = {}
+        print(f"  Building r{res} ACS cells (area-weighted)...")
+
+        # cell_id → accumulated raw counts
+        accum: dict[str, dict] = {}
 
         for _, row in bg_df.iterrows():
             if row["geojson"] is None:
                 continue
-            acs = acs_lookup.get(row["geoid"])
-            if not acs:
+            raw = acs_lookup.get(row["geoid"])
+            if not raw:
                 continue
             try:
                 geom = json.loads(row["geojson"])
             except Exception:
                 continue
-            for cell in geojson_to_cells(geom, res):
-                cell_attrs[cell] = {"cell_id": cell, "resolution": res, **acs}
 
-        print(f"    r{res}: {len(cell_attrs):,} cells with ACS data")
-        records.extend(cell_attrs.values())
+            cells = geojson_to_cells(geom, res)
+            if not cells:
+                continue
 
+            weights = _bg_cell_weights(spatial_con, row["geojson"], cells)
+
+            for cell, weight in weights.items():
+                if weight <= 0:
+                    continue
+                a = accum.setdefault(cell, {
+                    "pop": 0.0, "owner": 0.0, "renter": 0.0,
+                    "workers": 0.0, "transit": 0.0,
+                    "pov_below": 0.0, "pov_universe": 0.0,
+                    "income_num": 0.0, "income_den": 0.0,
+                    "home_val_num": 0.0, "home_val_den": 0.0,
+                })
+
+                pop   = raw["pop"]   or 0.0
+                owner = raw["owner"] or 0.0
+                rent  = raw["renter"] or 0.0
+
+                a["pop"]          += weight * pop
+                a["owner"]        += weight * owner
+                a["renter"]       += weight * rent
+                a["workers"]      += weight * (raw["workers"]      or 0.0)
+                a["transit"]      += weight * (raw["transit"]      or 0.0)
+                a["pov_below"]    += weight * (raw["pov_below"]    or 0.0)
+                a["pov_universe"] += weight * (raw["pov_universe"] or 0.0)
+
+                # Medians are averaged weighted by population / housing units
+                if raw["median_income"] is not None:
+                    a["income_num"] += weight * pop * raw["median_income"]
+                    a["income_den"] += weight * pop
+                if raw["median_home_value"] is not None:
+                    units = owner + rent
+                    a["home_val_num"] += weight * units * raw["median_home_value"]
+                    a["home_val_den"] += weight * units
+
+        for cell, a in accum.items():
+            total_units = a["owner"] + a["renter"]
+            records.append({
+                "cell_id":   cell,
+                "resolution": res,
+                "acs_pop":
+                    round(a["pop"]) if a["pop"] > 0 else None,
+                "acs_median_income":
+                    a["income_num"] / a["income_den"] if a["income_den"] > 0 else None,
+                "acs_median_home_value":
+                    a["home_val_num"] / a["home_val_den"] if a["home_val_den"] > 0 else None,
+                "acs_renter_rate":
+                    a["renter"] / total_units if total_units > 0 else None,
+                "acs_transit_rate":
+                    a["transit"] / a["workers"] if a["workers"] > 0 else None,
+                "acs_poverty_rate":
+                    a["pov_below"] / a["pov_universe"] if a["pov_universe"] > 0 else None,
+            })
+
+        print(f"    r{res}: {len(accum):,} cells with ACS data")
+
+    spatial_con.close()
     return pd.DataFrame(records)
 
 
-# ── Step 4: Merge into cell_summaries ─────────────────────────────────────────
+# ── Step 6: Merge into cell_summaries ─────────────────────────────────────────
 
 def _add_col_if_missing(con: duckdb.DuckDBPyConnection, col: str, dtype: str):
     existing = [r[0] for r in con.execute("DESCRIBE cell_summaries").fetchall()]
@@ -248,7 +368,7 @@ def _add_col_if_missing(con: duckdb.DuckDBPyConnection, col: str, dtype: str):
 
 
 def enrich_cell_store(con: duckdb.DuckDBPyConnection, acs_df: pd.DataFrame):
-    print("Step 4: Merging ACS into cell_summaries...")
+    print("Step 6: Merging ACS into cell_summaries...")
     con.register("_acs", acs_df)
 
     cols = [
@@ -275,7 +395,7 @@ def enrich_cell_store(con: duckdb.DuckDBPyConnection, acs_df: pd.DataFrame):
     """)
     con.unregister("_acs")
 
-    total = con.execute("SELECT COUNT(*) FROM cell_summaries").fetchone()[0]
+    total  = con.execute("SELECT COUNT(*) FROM cell_summaries").fetchone()[0]
     acs_ct = con.execute("SELECT COUNT(*) FROM cell_summaries WHERE acs_pop IS NOT NULL").fetchone()[0]
     print(f"  {acs_ct:,} / {total:,} cells enriched with ACS data")
 

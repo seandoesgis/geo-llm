@@ -38,8 +38,9 @@ All core data is open and nationally available. The default bounding box covers 
 | Dataset | Source | Script |
 |---|---|---|
 | Places, buildings, roads, land use | Overture Maps (latest release auto-detected via STAC) | `ingest.py` |
-| Census block group geometries | Census TIGER/Line 2020 | `supplemental.py`, `lodes.py` |
-| Demographics (population, income, housing, commute) | ACS 2023 5-year estimates — Census API | `supplemental.py` |
+| Census block geometries | Census TIGER/Line 2020 `tabblock20` shapefiles | `lodes.py` |
+| Census block group geometries | Census TIGER/Line 2020 `BG` shapefiles | `acs.py` |
+| Demographics (population, income, housing, commute) | ACS 2023 5-year estimates — Census API | `acs.py` |
 | Jobs by sector | LEHD LODES 2021 Workplace Area Characteristics | `lodes.py` |
 | Transit stops and schedules | GTFS feeds — auto-discovered from Mobility Database by bbox | `gtfs.py` |
 
@@ -54,7 +55,7 @@ geo-llm/
 ├── src/
 │   ├── config.py        # Region config: BBOX from .env, county FIPS via TIGERweb
 │   ├── ingest.py        # Overture Maps → H3 cells → DuckDB
-│   ├── supplemental.py  # Census TIGER block groups + ACS demographics → DuckDB
+│   ├── acs.py  # Census TIGER block groups + ACS demographics → DuckDB
 │   ├── lodes.py         # LEHD LODES job counts → DuckDB
 │   ├── gtfs.py          # GTFS transit (Mobility Database discovery) → DuckDB
 │   ├── api.py           # FastAPI — POST /query endpoint
@@ -63,7 +64,8 @@ geo-llm/
 │   └── index.html       # MapLibre GL map + draw UI + sidebar
 ├── data/
 │   ├── cell_store.duckdb
-│   ├── lodes/           # Cached LODES WAC CSV + TIGER BG shapefiles
+│   ├── lodes/           # Cached LODES WAC CSV + TIGER tabblock20 shapefiles
+│   ├── acs/             # Cached TIGER BG shapefiles
 │   └── gtfs/            # Cached GTFS zips
 └── .env                 # ANTHROPIC_API_KEY, BBOX
 ```
@@ -93,10 +95,12 @@ Queries Overture Maps Parquet directly from S3 (places, buildings, roads, land u
 ### 2. Demographics — Census ACS
 
 ```bash
-python -u src/supplemental.py
+python -u src/acs.py
 ```
 
-Downloads Census TIGER 2020 block group geometries, fetches ACS 2023 5-year estimates from the Census API for all counties in the configured region, and joins demographic fields to `cell_summaries` by H3 cell.
+Downloads Census TIGER 2020 block group polygon geometries, fetches ACS 2023 5-year estimates from the Census API for all counties in the configured region, and joins demographic fields to `cell_summaries` by H3 cell.
+
+Each block group is intersected with H3 cells using DuckDB spatial. Each cell accumulates a weighted sum of values from all overlapping block groups, weighted by `intersection_area / block_group_area`. Count fields (population) are summed; rate fields (renter rate, transit rate, poverty rate) are derived from accumulated raw counts; median fields (income, home value) use a population-weighted average. This avoids the "last write wins" error that would occur at coarser resolutions where many block groups overlap a single cell.
 
 ### 3. Jobs — LEHD LODES
 
@@ -105,7 +109,7 @@ python -u src/lodes.py             # uses states derived from BBOX
 python -u src/lodes.py --year 2020 # pin a data year (default: 2021)
 ```
 
-Downloads LODES8 Workplace Area Characteristics for all states intersecting the configured bbox, aggregates job counts to block group level, assigns to H3 cells using Census TIGER centroids, and writes job sector breakdowns to `cell_summaries`. Data is cached in `data/lodes/`.
+Downloads LODES8 Workplace Area Characteristics for all states intersecting the configured bbox and joins each census block's job counts to H3 cells using TIGER 2020 `tabblock20` block centroid coordinates (`INTPTLAT20` / `INTPTLON20`). Job counts are kept at block level (no block group rollup) — census blocks (~0.02 km²) are smaller than all three H3 resolutions, so centroid assignment is essentially exact. Block shapefiles are cached in `data/lodes/` (~20–400 MB per state, downloaded once).
 
 ### 4. Transit — GTFS
 
@@ -233,3 +237,6 @@ H3 cell IDs are string keys. All spatial relationships (neighbors, parent/child 
 
 **Jobs vs. places**
 Overture `place_count` reflects commercial activity density (restaurants, shops, offices). LODES `jobs_total` reflects employment — a large office park may have few Overture places but thousands of jobs. Using both together distinguishes job centers, retail corridors, and bedroom communities.
+
+**Spatial interpolation for census data**
+LODES WAC data originates at census block level (~0.02 km²) and is joined at that granularity — no block-group rollup. ACS data is only available at block group level (~1–2 km²), so `acs.py` uses DuckDB spatial areal interpolation (`ST_Intersection` area weighting) to distribute each block group's values proportionally across the H3 cells it overlaps. Both approaches avoid assigning an entire polygon's value to whichever cell contains its centroid, which would misplace jobs and population at r9 (~0.1 km²).

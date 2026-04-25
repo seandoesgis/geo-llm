@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-GTFS transit enrichment — runs after supplemental.py.
+GTFS transit enrichment — runs after acs.py.
 
 Downloads GTFS feeds for regional transit providers and summarizes
 transit infrastructure per H3 cell:
